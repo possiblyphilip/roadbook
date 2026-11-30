@@ -52,6 +52,13 @@ special_wpts = []
 special_idx = 0
 current_index = 0
 
+gps_has_fix = False
+gps_fix_quality = 0
+gps_satellite_count = 0
+gps_hdop = None
+gps_fix_mode = "--"
+gps_last_nmea_time = 0.0
+
 session_start_time = time.time()
 loaded_elapsed_seconds = 0.0
 last_saved_elapsed_seconds = 0.0
@@ -208,7 +215,7 @@ def open_gps():
 
 
 def recover_gps(reason="unknown"):
-    global gps_port
+    global gps_port, gps_has_fix, gps_fix_quality, gps_satellite_count, gps_hdop, gps_fix_mode
 
     with gps_lock:
         log_system_line(f"[GPS RECOVER] reason={reason}")
@@ -220,6 +227,11 @@ def recover_gps(reason="unknown"):
             log_system_line(f"[GPS CLOSE ERROR] {e}")
 
         gps_port = None
+        gps_has_fix = False
+        gps_fix_quality = 0
+        gps_satellite_count = 0
+        gps_hdop = None
+        gps_fix_mode = "--"
         time.sleep(1)
 
         try:
@@ -302,6 +314,7 @@ def bearing(lat1, lon1, lat2, lon2):
 def update_gps():
     global last_latlon, total_distance_km, heading_deg
     global special_idx, current_speed_kmh, current_speed_limit, show_speed, gps_port
+    global gps_has_fix, gps_fix_quality, gps_satellite_count, gps_hdop, gps_fix_mode, gps_last_nmea_time
 
     def parse_lat(parts):
         s = parts[3]
@@ -335,8 +348,35 @@ def update_gps():
 
             while gps_port.in_waiting:
                 candidate = gps_port.readline()
-                if candidate.startswith(b"$GPRMC"):
-                    line = candidate.decode(errors="ignore").strip()
+                decoded = candidate.decode(errors="ignore").strip()
+                if not decoded.startswith("$"):
+                    continue
+
+                gps_last_nmea_time = time.time()
+                parts = decoded.split(",")
+                sentence = parts[0]
+
+                if sentence.endswith("GGA"):
+                    try:
+                        gps_fix_quality = int(parts[6]) if len(parts) > 6 and parts[6] else 0
+                    except ValueError:
+                        gps_fix_quality = 0
+                    try:
+                        gps_satellite_count = int(parts[7]) if len(parts) > 7 and parts[7] else 0
+                    except ValueError:
+                        gps_satellite_count = 0
+                    try:
+                        gps_hdop = float(parts[8]) if len(parts) > 8 and parts[8] else None
+                    except ValueError:
+                        gps_hdop = None
+                    gps_has_fix = gps_fix_quality > 0
+
+                elif sentence.endswith("GSA"):
+                    mode = parts[2] if len(parts) > 2 else ""
+                    gps_fix_mode = {"1": "NO", "2": "2D", "3": "3D"}.get(mode, "--")
+
+                elif sentence.endswith("RMC"):
+                    line = decoded
 
     except (OSError, serial.SerialException) as e:
         log_system_line(f"[GPS IO ERROR] during read: {e}")
@@ -354,6 +394,7 @@ def update_gps():
         parts = line.split(",")
 
         if not (len(parts) > 7 and parts[2] == "A"):
+            gps_has_fix = False
             return False
 
         try:
@@ -365,8 +406,10 @@ def update_gps():
         lat = parse_lat(parts)
         lon = parse_lon(parts)
         if lat is None or lon is None:
+            gps_has_fix = False
             return False
 
+        gps_has_fix = True
         new_point = (lat, lon)
 
         if last_latlon:
@@ -463,44 +506,64 @@ def render_gps_strip():
         speed_w = speed_bbox[2] - speed_bbox[0]
         draw.text((824 - speed_w - 10, 175), speed_str, font=font_small, fill=255)
 
-    # ---- Middle Panel: Arrow toward special_idx if inside open radius ----
-    if special_idx < len(special_wpts):
+    # ---- Middle Panel: GPS status until fix, then arrow toward special_idx if inside open radius ----
+    middle_left = 275
+    middle_right = 549
+    middle_center_x = (middle_left + middle_right) // 2
+
+    if not gps_has_fix:
+        status_lines = ["NO GPS FIX"]
+        status_lines.append(f"SAT {gps_satellite_count:02d}  {gps_fix_mode}")
+        if gps_hdop is not None:
+            status_lines.append(f"HDOP {gps_hdop:.1f}")
+        else:
+            status_lines.append(f"Q {gps_fix_quality}")
+
+        line_height = font_small.size + 6
+        start_y = 42
+        for i, text in enumerate(status_lines):
+            bbox = draw.textbbox((0, 0), text, font=font_small)
+            text_w = bbox[2] - bbox[0]
+            x = middle_center_x - text_w // 2
+            y = start_y + i * line_height
+            draw.text((x, y), text, font=font_small, fill=0)
+
+    elif special_idx < len(special_wpts) and last_latlon:
         sp = special_wpts[special_idx]
-        if last_latlon:
-            dist_to_sp = haversine(last_latlon[0], last_latlon[1], sp["lat"], sp["lon"])
-            if dist_to_sp < sp["open"]:
-                sp_bearing = bearing(last_latlon[0], last_latlon[1], sp["lat"], sp["lon"])
-                rel_bearing = (sp_bearing - heading_deg + 360) % 360
+        dist_to_sp = haversine(last_latlon[0], last_latlon[1], sp["lat"], sp["lon"])
+        if dist_to_sp < sp["open"]:
+            sp_bearing = bearing(last_latlon[0], last_latlon[1], sp["lat"], sp["lon"])
+            rel_bearing = (sp_bearing - heading_deg + 360) % 360
 
-                center_x, center_y = 412, 100
-                length = 60
-                angle_rad = math.radians(rel_bearing)
-                end_x = center_x + length * math.sin(angle_rad)
-                end_y = center_y - length * math.cos(angle_rad)
+            center_x, center_y = 412, 100
+            length = 60
+            angle_rad = math.radians(rel_bearing)
+            end_x = center_x + length * math.sin(angle_rad)
+            end_y = center_y - length * math.cos(angle_rad)
 
-                draw.line([(center_x, center_y), (end_x, end_y)], fill=0, width=5)
+            draw.line([(center_x, center_y), (end_x, end_y)], fill=0, width=5)
 
-                head_length = 20
-                head_width = 12
-                base_x = end_x - head_length * math.sin(angle_rad)
-                base_y = end_y + head_length * math.cos(angle_rad)
+            head_length = 20
+            head_width = 12
+            base_x = end_x - head_length * math.sin(angle_rad)
+            base_y = end_y + head_length * math.cos(angle_rad)
 
-                left_x = base_x - head_width * math.cos(angle_rad)
-                left_y = base_y - head_width * math.sin(angle_rad)
-                right_x = base_x + head_width * math.cos(angle_rad)
-                right_y = base_y + head_width * math.sin(angle_rad)
+            left_x = base_x - head_width * math.cos(angle_rad)
+            left_y = base_y - head_width * math.sin(angle_rad)
+            right_x = base_x + head_width * math.cos(angle_rad)
+            right_y = base_y + head_width * math.sin(angle_rad)
 
-                draw.polygon([
-                    (end_x, end_y),
-                    (left_x, left_y),
-                    (right_x, right_y)
-                ], fill=0)
+            draw.polygon([
+                (end_x, end_y),
+                (left_x, left_y),
+                (right_x, right_y)
+            ], fill=0)
 
-                meters = int(dist_to_sp * 1000)
-                dist_str = f"{meters} m"
-                dist_bbox = draw.textbbox((0, 0), dist_str, font=font_small)
-                dist_w = dist_bbox[2] - dist_bbox[0]
-                draw.text(((825 - dist_w) // 2, 175), dist_str, font=font_small, fill=255)
+            meters = int(dist_to_sp * 1000)
+            dist_str = f"{meters} m"
+            dist_bbox = draw.textbbox((0, 0), dist_str, font=font_small)
+            dist_w = dist_bbox[2] - dist_bbox[0]
+            draw.text(((825 - dist_w) // 2, 175), dist_str, font=font_small, fill=255)
 
     final = gps_strip.rotate(90, expand=True).quantize(colors=16)
     final.save(TMP_GPS_PATH, format="BMP")
@@ -704,6 +767,8 @@ render_gps_strip()
 def gps_loop():
     while True:
         if update_gps():
+            render_gps_strip()
+        else:
             render_gps_strip()
         time.sleep(2)
 
